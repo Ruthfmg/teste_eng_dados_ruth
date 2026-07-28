@@ -1,0 +1,9 @@
+Top 5 clientes com mais atualizacoes na base
+--------------------------------------------------
+cod_cliente=396: 5 atualizacoes
+cod_cliente=479: 5 atualizacoes
+cod_cliente=878: 5 atualizacoes
+cod_cliente=855: 4 atualizacoes
+cod_cliente=71: 3 atualizacoes
+
+Media de idade dos clientes (unico registro/cliente): 51.74 anos

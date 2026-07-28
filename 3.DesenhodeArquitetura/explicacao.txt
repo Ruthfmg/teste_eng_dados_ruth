@@ -1,0 +1,108 @@
+Arquitetura Enxuta (FinOps) - MySQL para Data Lake Medalhao (AWS)
+====================================================================
+
+Ver desenho.jpg para o diagrama completo. Esta versao prioriza simplicidade
+e custo: apenas servicos gerenciados/serverless, sem nenhum componente
+"always-on" (sem Kinesis, sem Step Functions/EventBridge, sem Redshift,
+sem cluster fixo).
+
+1. Captura de dados (CDC)
+--------------------------
+- AWS DMS Serverless em modo "ongoing replication" le o binlog do MySQL
+  (RDS) e captura inserts/updates/deletes, sem impactar a carga
+  transacional do banco (nao faz polling por SELECT).
+- O DMS grava os eventos direto no S3 (Bronze) em micro-lotes, sem
+  Kinesis no meio: o requisito do teste e ingestao BATCH, nao streaming
+  em tempo real, entao o buffer de streaming e um custo continuo
+  desnecessario aqui.
+- FinOps: DMS Serverless cobra por DCU-hora somente durante replicacao
+  ativa, eliminando o custo de uma instancia fixa (ex.: dms.t3.medium)
+  rodando 24/7 majoritariamente ociosa.
+
+2. Camada Bronze
+-----------------
+- Dado bruto gravado em Parquet no S3, particionado fisicamente por
+  `anomesdia` (data de processamento), preservando o dado o mais proximo
+  possivel da origem. Isso viabiliza reprocessamento e auditoria: qualquer
+  erro nas camadas seguintes pode ser corrigido reprocessando a partir da
+  Bronze, sem voltar ao MySQL.
+- FinOps: Lifecycle Policy no bucket Bronze - S3 Standard nos primeiros
+  30 dias, S3 Standard-IA dos 30 aos 90 dias, Glacier Instant Retrieval
+  a partir dos 90 dias. Dado bruto raramente e reprocessado apos a janela
+  inicial, entao mante-lo em Standard indefinidamente seria desperdicio.
+
+3. Camada Silver
+-----------------
+- Um AWS Glue Job (PySpark) le a Bronze e aplica: dedup mantendo sempre a
+  versao mais recente por cliente, padronizacao de tipos/nomes de colunas,
+  validacoes de qualidade (completude, unicidade, validade - mesmo
+  principio do script_data_quality.py do item 4).
+- Escrita em Parquet particionado por `anomesdia`, com overwrite dinamico
+  de particao para permitir reprocessamento idempotente do dia.
+- FinOps: execution class **Flex** (~34% mais barato que Standard,
+  adequado porque o job nao tem exigencia de latencia critica) e workers
+  `G.1X` no minimo necessario, com auto scaling - paga-se por DPU-segundo
+  apenas durante a execucao, sem cluster ocioso.
+
+4. Camada Gold
+---------------
+- Um segundo Glue Job (tambem Flex) consome a Silver e grava agregados de
+  negocio prontos para consumo analitico, mantendo a Silver como fonte
+  neutra e reutilizavel por varios consumidores Gold.
+
+5. Orquestracao
+-----------------
+- A sequencia Bronze -> Silver -> Gold e encadeada com **Glue Triggers**
+  nativos: um trigger agendado (schedule diario) dispara o job Silver, e
+  um trigger "on job success" dispara o job Gold em seguida.
+- FinOps: Glue Triggers nao tem custo proprio de orquestracao - substituem
+  Step Functions + EventBridge, que cobrariam por state transition/regra
+  sem agregar valor real para uma cadeia simples de 2 jobs.
+
+6. Catalogo e governanca
+---------------------------
+- Todas as camadas sao catalogadas no Glue Data Catalog (schema,
+  particoes), fonte unica de metadados usada tanto pelos jobs Spark
+  quanto pela ferramenta de consulta.
+- AWS Lake Formation concede permissoes de acesso a nivel de tabela,
+  coluna e linha sobre as tabelas do Glue Catalog (ex.: mascarar
+  `vl_renda` para personas sem permissao financeira, ou restringir acesso
+  a Gold sem acesso a Bronze/Silver, que podem conter dado sensivel bruto).
+- IAM Roles dedicadas por squad/persona (analista, cientista de dados,
+  job de engenharia) seguindo o principio de menor privilegio.
+- FinOps: Glue Data Catalog (primeiro milhao de objetos/requests gratis
+  por mes) e Lake Formation nao tem cobranca propria - reaproveitam a
+  infraestrutura ja paga (Glue + S3), entao a governanca sai
+  essencialmente "de graca" nesta escala.
+
+7. Consumo
+-----------
+- Amazon Athena consulta a Gold (e a Silver, se necessario) sob demanda.
+- Amazon QuickSight e opcional, plugado apenas se houver demanda recorrente
+  de dashboard; caso contrario, Athena + qualquer client SQL ja atende.
+- FinOps: optou-se por Athena (serverless, paga por TB escaneado, ~$5/TB)
+  em vez de Redshift, que tem custo minimo mesmo ocioso (RPU-hours base
+  no modo Serverless, ou instancia fixa no modo provisionado) e nao se
+  justifica para o volume do caso. O particionamento por `anomesdia` e o
+  formato Parquet colunar reduzem diretamente o volume escaneado por
+  consulta, que e o principal fator de custo do Athena. QuickSight, quando
+  usado, cobra por sessao (Reader pay-per-session) em vez de licenca fixa
+  por usuario.
+
+8. Resiliencia, custo e crescimento
+--------------------------------------
+- Resiliencia: Bronze imutavel permite reprocessar qualquer camada a
+  jusante sem nova extracao do MySQL; DMS com CDC ongoing retoma do
+  checkpoint apos falhas transitorias.
+- Custo-beneficio: nenhum componente desta arquitetura fica ligado quando
+  nao ha trabalho a fazer - DMS Serverless, Glue Jobs, Glue Triggers,
+  Lake Formation e Athena sao todos pay-per-use ou sem custo proprio; o
+  unico custo continuo e o armazenamento no S3, mitigado pelas Lifecycle
+  Policies.
+- Manutencao: modularizacao por camada (um job por transicao) facilita
+  isolar e corrigir falhas sem impactar as demais camadas.
+- Escalabilidade: novas tabelas do MySQL podem ser incorporadas
+  replicando o mesmo padrao (nova task no DMS + novos Glue Jobs/Triggers)
+  sem redesenhar a arquitetura; se o volume ou a exigencia de latencia
+  crescer, Kinesis, Step Functions ou Redshift podem ser reintroduzidos
+  pontualmente, sem afetar as camadas ja construidas.

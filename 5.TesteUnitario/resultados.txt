@@ -1,0 +1,27 @@
+$ python -m pytest unit_test.py -v
+
+============================= test session starts =============================
+platform win32 -- Python 3.10.1, pytest-9.1.1, pluggy-1.6.0
+rootdir: 5.TesteUnitario
+
+collecting ... collected 5 items
+
+unit_test.py::test_mantem_apenas_a_atualizacao_mais_recente_por_cliente PASSED [ 20%]
+unit_test.py::test_cliente_com_registro_unico_e_mantido PASSED           [ 40%]
+unit_test.py::test_empate_na_data_de_atualizacao_mantem_apenas_um_registro PASSED [ 60%]
+unit_test.py::test_dataframe_vazio_retorna_dataframe_vazio PASSED        [ 80%]
+unit_test.py::test_coluna_dt_atualizacao_ausente_gera_erro PASSED        [100%]
+
+============================= 5 passed in 31.95s ==============================
+
+Funcao testada: common.transformations.deduplicar_clientes
+
+Cobertura:
+- Happy path: cliente com multiplas atualizacoes mantem somente o registro
+  com a maior dt_atualizacao.
+- Borda: cliente com um unico registro e mantido; DataFrame vazio retorna
+  vazio sem erro; empate de dt_atualizacao resulta em exatamente um
+  registro remanescente (a funcao nao garante qual dos empatados
+  sobrevive - limitacao documentada, resolveria com um criterio de
+  desempate adicional, ex.: id de evento de atualizacao).
+- Erro: DataFrame sem a coluna dt_atualizacao levanta AnalysisException.
